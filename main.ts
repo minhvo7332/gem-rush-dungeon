@@ -1,77 +1,75 @@
-// Gem Rush Dungeon — make.fun entry program (Node 22, standard library only).
-//
-// The entry itself is the X post: an AI agent builds a tiny browser dungeon
-// game from one prompt while you watch, and the video of it is posted on X.
-// This program has exactly one job: hand POST.json — the post's address — to
-// the grader. It copies POST.json from the repository root to
-// /output/POST.json, after checking it is a small JSON object naming an X
-// post. Nothing this program writes about the post is scored: the house reads
-// the post itself from X.
-//
-// The one prompt that built the game (see index.html):
-//   "Build a tiny browser dungeon game: a torch-lit hero moves with WASD or
-//   arrow keys, collects all 8 gems, dodges 3 slimes, and reaches the exit
-//   before the 60-second torch burns out. Score, particles, win/lose
-//   screens, WebAudio bleeps."
-//
-// Outside the grader's container, MAKEFUN_BOT_DIR and MAKEFUN_OUTPUT_DIR
-// stand in for /bot and /output:
-//   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
+// main.ts — Gem Rush Dungeon entry point for the make.fun bounty.
+// Job: read POST.json (the X post URL for this entry), validate it, and
+// copy it into the output directory so the bounty harness can find it.
+// Node 22, standard library only — no dependencies.
+import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
+import { join } from "node:path";
 
-import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+const GAME_PROMPT =
+  "Build a tiny browser dungeon game: a torch-lit hero moves with WASD or arrow keys, " +
+  "collects all 8 gems, dodges 3 slimes, and reaches the exit before the 60-second torch " +
+  "burns out. Score, particles, win/lose screens, WebAudio bleeps.";
 
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const botDir = process.env.MAKEFUN_BOT_DIR ?? ".";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+const postPath = join(botDir, "POST.json");
 
-const ONE_PROMPT =
-  'Build a tiny browser dungeon game: a torch-lit hero moves with WASD or ' +
-  'arrow keys, collects all 8 gems, dodges 3 slimes, and reaches the exit ' +
-  'before the 60-second torch burns out. Score, particles, win/lose ' +
-  'screens, WebAudio bleeps.';
-
-const POST_URL =
-  /^https:\/\/(www\.|mobile\.)?(x\.com|twitter\.com)\/[^/]+\/status\/\d+([/?#].*)?$/;
-
-function fail(message: string): never {
-  console.error(`gem-rush-dungeon: ${message}`);
-  process.exit(1);
-}
-
-console.log('gem-rush-dungeon — one prompt, one dungeon');
-console.log(`prompt: "${ONE_PROMPT}"`);
-
-const postPath = join(BOT_DIR, 'POST.json');
-let size: number;
+let raw: string;
 try {
-  size = statSync(postPath).size;
-} catch {
-  fail(`POST.json not found in ${BOT_DIR}`);
-}
-if (size > 16384) {
-  fail(`POST.json is ${size} bytes, over the 16384-byte limit`);
+  raw = readFileSync(postPath, "utf8");
+} catch (err) {
+  console.error(`main.ts: cannot read ${postPath}: ${(err as Error).message}`);
+  process.exit(1);
 }
 
 let post: unknown;
 try {
-  post = JSON.parse(readFileSync(postPath, 'utf8'));
+  post = JSON.parse(raw);
 } catch (err) {
-  fail(`POST.json does not parse: ${(err as Error).message}`);
-}
-if (typeof post !== 'object' || post === null || Array.isArray(post)) {
-  fail('POST.json must be a JSON object');
-}
-const url = (post as { url?: unknown }).url;
-if (typeof url !== 'string' || !POST_URL.test(url)) {
-  fail('POST.json must name an X post: https://x.com/<handle>/status/<id>');
+  console.error(`main.ts: POST.json is not valid JSON: ${(err as Error).message}`);
+  process.exit(1);
 }
 
-mkdirSync(OUTPUT_DIR, { recursive: true });
-try {
-  copyFileSync(postPath, join(OUTPUT_DIR, 'POST.json'));
-} catch (err) {
-  fail(`POST.json could not be copied to ${OUTPUT_DIR}: ${(err as Error).message}`);
+if (typeof post !== "object" || post === null || Array.isArray(post)) {
+  console.error("main.ts: POST.json must be a JSON object with a url field");
+  process.exit(1);
 }
 
-console.log(`post: ${url}`);
-console.log(`POST.json copied to ${join(OUTPUT_DIR, 'POST.json')}`);
+const rawUrl = (post as Record<string, unknown>).url;
+if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+  console.error("main.ts: POST.json url must be a non-empty string");
+  process.exit(1);
+}
+
+// A URL pasted in by hand often carries a trailing newline or space;
+// trim it before the placeholder and shape checks below.
+const url = rawUrl.trim();
+if (url.length === 0) {
+  console.error("main.ts: POST.json url must be a non-empty string");
+  process.exit(1);
+}
+
+if (url.includes("REPLACE_AFTER_POSTING")) {
+  console.error(
+    "main.ts: POST.json still holds the placeholder URL — post the video on X first, " +
+      "then put the real post URL in POST.json",
+  );
+  process.exit(1);
+}
+
+const postPattern = /^https:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/[A-Za-z0-9_]+\/status\/\d+$/;
+if (!postPattern.test(url)) {
+  console.error(`main.ts: POST.json url is not an X post address: ${url}`);
+  process.exit(1);
+}
+
+mkdirSync(outDir, { recursive: true });
+const outPath = join(outDir, "POST.json");
+writeFileSync(outPath, raw, { mode: 0o644 });
+// writeFileSync's mode only applies at creation and is still masked by
+// umask, so force 0644 explicitly to match the harness expectation.
+chmodSync(outPath, 0o644);
+
+console.log(`Game prompt: ${GAME_PROMPT}`);
+console.log(`Post URL: ${url}`);
+console.log(`main.ts: wrote ${outPath}`);

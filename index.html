@@ -2,65 +2,79 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Gem Rush Dungeon — one prompt, one dungeon</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gem Rush Dungeon</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #0b0812; height: 100%; overflow: hidden; }
-  body { display: flex; align-items: center; justify-content: center; }
-  canvas { width: 100vw; height: 100vh; object-fit: contain; display: block; background: #0b0812; }
+  html, body { margin: 0; padding: 0; background: #0a0812; height: 100%; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-family: "Courier New", ui-monospace, monospace; color: #f5d76e;
+  }
+  #hud {
+    width: 720px; display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 4px; font-size: 17px; font-weight: bold; letter-spacing: 1px;
+    box-sizing: border-box;
+  }
+  #hud .hearts { color: #ff5d73; }
+  #hud .torch { color: #ffa63d; }
+  #hud .score { color: #7df9c8; }
+  #hud .gems { color: #7fd4ff; }
+  canvas {
+    display: block; background: #14101f; border: 3px solid #4a3566;
+    border-radius: 6px; cursor: pointer; image-rendering: pixelated;
+  }
+  #hint { margin-top: 8px; font-size: 13px; color: #8d84a8; }
 </style>
 </head>
 <body>
-<canvas id="game" width="960" height="540"></canvas>
+<div id="hud">
+  <span class="gems" id="hud-gems">💎 0 / 8</span>
+  <span class="hearts" id="hud-hearts">♥ ♥ ♥</span>
+  <span class="torch" id="hud-time">🔥 60s</span>
+  <span class="score" id="hud-score">SCORE 0</span>
+</div>
+<canvas id="game" width="720" height="576"></canvas>
+<div id="hint">WASD / Arrow keys to move &nbsp;•&nbsp; Grab all 8 gems, dodge the slimes, reach the exit before the torch dies</div>
 <script>
-'use strict';
-/*
- * GEM RUSH DUNGEON — built from ONE prompt:
- * "Build a tiny browser dungeon game: a torch-lit hero moves with WASD or
- *  arrow keys, collects all 8 gems, dodges 3 slimes, and reaches the exit
- *  before the 60-second torch burns out. Score, particles, win/lose
- *  screens, WebAudio bleeps."
- *
- * Controls: WASD / arrow keys to move. Click or ENTER to start / restart.
- * Demo mode (?demo=1): an autopilot plays the whole game by itself.
- * ?seed=N sets the demo RNG seed. ?time=N overrides the torch timer.
- *
- * Map legend: '#' wall, '.' floor, 'G' gem, 'H' hero start, 'E' exit.
- */
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
+"use strict";
+// ---------------------------------------------------------------------------
+// Gem Rush Dungeon — a tiny torch-lit dungeon game, single file.
+// Hero: WASD / arrows. Collect 8 gems, dodge 3 slimes, reach the exit
+// before the 60-second torch burns out. 3 hearts. ?time=N overrides the
+// timer, ?demo=1&seed=7 runs a self-playing autopilot (BFS, slime-avoiding).
+// ---------------------------------------------------------------------------
 
-const TILE = 32, COLS = 30, ROWS = 15, TOP = 60;
-const W = COLS * TILE, H = TOP + ROWS * TILE; // 960 x 540
-const TIME_LIMIT = 60, GEM_TOTAL = 8, HEARTS_MAX = 3;
+const TILE = 48, COLS = 15, ROWS = 12;
+const W = COLS * TILE, H = ROWS * TILE;
+const HERO_SPEED = 155, HERO_R = 14;
+const SLIME_PATROL = 46, SLIME_CHASE = 74, CHASE_RANGE = 165;
+const TOTAL_GEMS = 8, TOTAL_HEARTS = 3;
 
+// My own dungeon layout: '#' wall, '.' floor, 'H' hero start, '*' gem,
+// 's' slime, 'E' exit. Two open corridors up top, pillar walls below.
 const MAP = [
-  '##############################',
-  '#............................#',
-  '#..G.#........G..#.........G.#',
-  '#....#...........#........#..#',
-  '#....#.....####..#........#..#',
-  '#....#...........#.......G#..#',
-  '#............................#',
-  '#....G.....#.........#.......#',
-  '#..........#.........#.......#',
-  '#......#####.................#',
-  '#.............#......#.......#',
-  '#..#..........#......#..###..#',
-  '#.G#..........#.G..........G.#',
-  '#.H........................E.#',
-  '##############################',
+  "###############",
+  "#.....*...*...#",
+  "#H............#",
+  "#..##...##....#",
+  "#.*....#....*.#",
+  "#..##.....##..#",
+  "#..*..s...s...#",
+  "#..##.....##..#",
+  "#.*....#....*.#",
+  "#..##...##..*.#",
+  "#..s........E.#",
+  "###############",
 ];
 
 const params = new URLSearchParams(location.search);
-const DEMO = params.get('demo') === '1';
-const SEED = parseInt(params.get('seed') || '7', 10) || 7;
-const TIME_OVERRIDE = parseInt(params.get('time') || '', 10);
+const TIME_LIMIT = Math.max(5, parseInt(params.get("time") || "60", 10) || 60);
+const DEMO = params.get("demo") === "1";
+const SEED = parseInt(params.get("seed") || "7", 10) || 7;
 
-// Deterministic RNG (mulberry32) so the demo run is reproducible.
 function mulberry32(a) {
   return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
@@ -68,471 +82,522 @@ function mulberry32(a) {
 }
 const rng = mulberry32(SEED);
 
-// ---- parse the map ----
-const solid = new Uint8Array(COLS * ROWS);
-const GEM_SPOTS = [];
-let HERO_START = { x: 48, y: TOP + 13 * TILE + 16 };
-let EXIT_SPOT = { x: 27 * TILE + 16, y: TOP + 13 * TILE + 16 };
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+// --- Level parsing ---------------------------------------------------------
+const walls = [];
+const gems = [];
+const slimes = [];
+let exitTile = { x: 13, y: 10 };
+let startTile = { x: 1, y: 2 };
 for (let y = 0; y < ROWS; y++) {
   for (let x = 0; x < COLS; x++) {
-    const ch = MAP[y][x];
-    const cx = x * TILE + TILE / 2, cy = TOP + y * TILE + TILE / 2;
-    if (ch === '#') solid[x + y * COLS] = 1;
-    else if (ch === 'G') GEM_SPOTS.push({ x: cx, y: cy });
-    else if (ch === 'H') HERO_START = { x: cx, y: cy };
-    else if (ch === 'E') EXIT_SPOT = { x: cx, y: cy };
+    const c = MAP[y][x];
+    if (c === "#") walls.push([x, y]);
+    else if (c === "*") gems.push({ x: x * TILE + TILE / 2, y: y * TILE + TILE / 2, tx: x, ty: y, taken: false, phase: rng() * Math.PI * 2 });
+    else if (c === "s") slimes.push({ x: x * TILE + TILE / 2, y: y * TILE + TILE / 2, dir: rng() < 0.5 ? -1 : 1, wob: rng() * Math.PI * 2 });
+    else if (c === "E") exitTile = { x, y };
+    else if (c === "H") startTile = { x, y };
   }
 }
-const tileCenter = (cx, cy) => ({ x: cx * TILE + TILE / 2, y: TOP + cy * TILE + TILE / 2 });
-function isSolid(cx, cy) {
-  if (cx < 0 || cy < 0 || cx >= COLS || cy >= ROWS) return true;
-  return solid[cx + cy * COLS] === 1;
+const wallSet = new Set(walls.map(([x, y]) => x + "," + y));
+function isWall(tx, ty) {
+  return tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS || wallSet.has(tx + "," + ty);
 }
-function circleHitsWall(px, py, r) {
-  const x0 = Math.floor((px - r) / TILE), x1 = Math.floor((px + r) / TILE);
-  const y0 = Math.floor((py - TOP - r) / TILE), y1 = Math.floor((py - TOP + r) / TILE);
-  for (let cy = y0; cy <= y1; cy++) {
-    for (let cx = x0; cx <= x1; cx++) {
-      if (!isSolid(cx, cy)) continue;
-      const rx = Math.max(cx * TILE, Math.min(px, cx * TILE + TILE));
-      const ry = Math.max(TOP + cy * TILE, Math.min(py, TOP + cy * TILE + TILE));
-      if ((px - rx) * (px - rx) + (py - ry) * (py - ry) < r * r) return true;
-    }
-  }
-  return false;
-}
+function tileCenter(tx, ty) { return { x: tx * TILE + TILE / 2, y: ty * TILE + TILE / 2 }; }
 
-// Slime patrols: [from-tile, to-tile] pairs, walked back and forth.
-const SLIME_PATROLS = [
-  [[10, 2], [10, 6]],
-  [[23, 8], [28, 8]],
-  [[13, 6], [13, 9]],
-];
-
-// ---- audio: tiny WebAudio synth, fully guarded ----
+// --- Game state ------------------------------------------------------------
+const hero = {
+  x: startTile.x * TILE + TILE / 2,
+  y: startTile.y * TILE + TILE / 2,
+  r: HERO_R,
+  invuln: 0,
+  face: 1,
+};
+const game = {
+  state: "start",          // start | playing | won | lost
+  reason: "",              // torch | hearts (when lost)
+  hearts: TOTAL_HEARTS,
+  gems: 0,
+  score: 0,
+  timeLeft: TIME_LIMIT,
+  elapsed: 0,
+};
+const keys = {};
+const particles = [];
 let audioCtx = null;
-function audio() {
+
+window.__game = {
+  state: game.state,
+  hero: { x: hero.x, y: hero.y },
+  gems: game.gems,
+  score: game.score,
+  hearts: game.hearts,
+  timeLeft: game.timeLeft,
+  reason: game.reason,
+};
+function syncExpose() {
+  window.__game.state = game.state;
+  window.__game.hero.x = hero.x;
+  window.__game.hero.y = hero.y;
+  window.__game.gems = game.gems;
+  window.__game.score = game.score;
+  window.__game.hearts = game.hearts;
+  window.__game.timeLeft = game.timeLeft;
+  window.__game.reason = game.reason;
+}
+
+// --- Audio (guarded) -------------------------------------------------------
+function beep(freq, dur, type, vol) {
+  try {
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type || "sine";
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* audio is cosmetic; never break the game */ }
+}
+function jingle(notes) {
+  notes.forEach((n, i) => setTimeout(() => beep(n, 0.16, "triangle", 0.14), i * 110));
+}
+function initAudio() {
   try {
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    return audioCtx;
-  } catch (e) { return null; }
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  } catch (e) { audioCtx = null; }
 }
-function tone(freq, dur, type, vol, delay) {
-  const ac = audio(); if (!ac) return;
-  try {
-    const t0 = ac.currentTime + (delay || 0);
-    const o = ac.createOscillator(), g = ac.createGain();
-    o.type = type || 'square'; o.frequency.setValueAtTime(freq, t0);
-    g.gain.setValueAtTime(vol || 0.08, t0);
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g); g.connect(ac.destination);
-    o.start(t0); o.stop(t0 + dur + 0.02);
-  } catch (e) { /* silent */ }
-}
-const sfxPickup = () => { tone(988, 0.09, 'square', 0.07); tone(1480, 0.12, 'square', 0.06, 0.07); };
-const sfxHurt = () => { tone(150, 0.25, 'sawtooth', 0.10); };
-const sfxWin = () => { [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.18, 'triangle', 0.09, i * 0.11)); };
-const sfxLose = () => { [392, 311, 233].forEach((f, i) => tone(f, 0.22, 'sawtooth', 0.08, i * 0.14)); };
 
-// ---- state ----
-let state = 'start'; // start | playing | won | lost
-let hero, gems, slimes, particles, score, hearts, timeLeft, exitOpen, loseReason, invuln;
-let keys = {};
-let demoPath = null, demoTimer = 0;
-
-function reset() {
-  hero = { x: HERO_START.x, y: HERO_START.y, r: 13, speed: 180, face: 1 };
-  gems = GEM_SPOTS.map((s) => ({ x: s.x, y: s.y, taken: false, bob: rng() * 6.28 }));
-  slimes = SLIME_PATROLS.map((p, i) => {
-    const a = tileCenter(p[0][0], p[0][1]), b = tileCenter(p[1][0], p[1][1]);
-    return { x: a.x, y: a.y, ax: a.x, ay: a.y, bx: b.x, by: b.y, toB: true, r: 13, wob: rng() * 6.28, hue: i };
-  });
-  particles = [];
-  score = 0; hearts = HEARTS_MAX;
-  timeLeft = Number.isFinite(TIME_OVERRIDE) && TIME_OVERRIDE > 0 ? TIME_OVERRIDE : TIME_LIMIT;
-  exitOpen = false; loseReason = ''; invuln = 0;
-  demoPath = null; demoTimer = 0;
-  state = DEMO ? 'playing' : 'start';
-}
-reset();
-
-function burst(x, y, color, n, speed) {
+// --- Particles -------------------------------------------------------------
+function burst(x, y, color, n) {
   for (let i = 0; i < n; i++) {
-    const a = rng() * Math.PI * 2, v = (0.3 + rng() * 0.7) * (speed || 140);
-    particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40, life: 0.5 + rng() * 0.4, max: 0.9, color, size: 2 + rng() * 3 });
+    const a = rng() * Math.PI * 2, sp = 40 + rng() * 130;
+    particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 30, life: 0.55 + rng() * 0.4, max: 0.9, color, size: 2 + rng() * 3 });
   }
 }
 
-function startGame() {
-  if (state === 'playing') return;
-  reset();
-  state = 'playing';
-  audio();
+// --- Collision -------------------------------------------------------------
+function hitsWall(x, y, r) {
+  const x0 = Math.floor((x - r) / TILE), x1 = Math.floor((x + r) / TILE);
+  const y0 = Math.floor((y - r) / TILE), y1 = Math.floor((y + r) / TILE);
+  for (let ty = y0; ty <= y1; ty++)
+    for (let tx = x0; tx <= x1; tx++)
+      if (isWall(tx, ty)) return true;
+  return false;
+}
+function moveBody(b, dx, dy) {
+  // Axis-separated movement so the hero slides along walls.
+  if (dx !== 0 && !hitsWall(b.x + dx, b.y, b.r || 13)) b.x += dx;
+  if (dy !== 0 && !hitsWall(b.x, b.y + dy, b.r || 13)) b.y += dy;
 }
 
-// ---- input ----
-const GAME_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '];
-addEventListener('keydown', (e) => {
-  if (GAME_KEYS.includes(e.key)) e.preventDefault();
-  keys[e.key.toLowerCase()] = true;
-  if (e.key === 'Enter' || e.key === ' ') {
-    if (state === 'start' || state === 'won' || state === 'lost') startGame();
-  }
-});
-addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
-canvas.addEventListener('pointerdown', () => {
-  if (state === 'start' || state === 'won' || state === 'lost') startGame();
-});
-
-// ---- demo autopilot: BFS over the tile grid, routing around slimes ----
-function bfsPath(sx, sy, tx, ty, blocked) {
-  const key = (x, y) => y * COLS + x;
-  const prev = new Map(); const q = [[sx, sy]];
-  prev.set(key(sx, sy), null);
+// --- BFS pathfinding (demo autopilot) --------------------------------------
+function bfs(sx, sy, tx, ty, blocked) {
+  if (sx === tx && sy === ty) return [];
+  const key = (x, y) => x + "," + y;
+  const prev = new Map([[key(sx, sy), null]]);
+  const q = [[sx, sy]];
   while (q.length) {
-    const [x, y] = q.shift();
-    if (x === tx && y === ty) {
-      const path = []; let k = key(x, y);
-      while (k !== null) { path.push([k % COLS, Math.floor(k / COLS)]); k = prev.get(k); }
-      return path.reverse();
-    }
+    const [cx, cy] = q.shift();
     for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const nx = x + dx, ny = y + dy;
-      if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
-      if (isSolid(nx, ny)) continue;
-      if (blocked && blocked(nx, ny)) continue;
-      const k = key(nx, ny);
-      if (!prev.has(k)) { prev.set(k, key(x, y)); q.push([nx, ny]); }
+      const nx = cx + dx, ny = cy + dy;
+      if (isWall(nx, ny) || prev.has(key(nx, ny))) continue;
+      if (blocked && blocked.has(key(nx, ny)) && !(nx === tx && ny === ty)) continue;
+      prev.set(key(nx, ny), [cx, cy]);
+      if (nx === tx && ny === ty) {
+        const path = [[nx, ny]];
+        let cur = [cx, cy];
+        while (cur) { path.unshift(cur); cur = prev.get(key(cur[0], cur[1])); }
+        return path.slice(1);
+      }
+      q.push([nx, ny]);
     }
   }
   return null;
 }
-function demoThink(dt) {
-  demoTimer -= dt;
-  if (demoTimer > 0) return;
-  demoTimer = 0.25;
-  const hx = Math.floor(hero.x / TILE), hy = Math.floor((hero.y - TOP) / TILE);
-  const target = gems.find((g) => !g.taken) || (exitOpen ? { x: EXIT_SPOT.x, y: EXIT_SPOT.y } : null);
-  if (!target) { demoPath = null; return; }
-  // Block tiles near a slime AND near any point of a slime's whole patrol
-  // segment, so the autopilot never routes through a corridor a slime is
-  // about to patrol into — only its current spot is not enough.
-  const distSeg = (px, py, ax, ay, bx, by) => {
-    const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
-    let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
-    t = Math.max(0, Math.min(1, t));
-    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-  };
-  const blocked = (cx, cy) => {
-    const c = tileCenter(cx, cy);
-    if (slimes.some((s) => Math.hypot(s.x - c.x, s.y - c.y) < 64)) return true;
-    return slimes.some((s) => distSeg(c.x, c.y, s.ax, s.ay, s.bx, s.by) < 72);
-  };
-  const tx = Math.floor(target.x / TILE), ty = Math.floor((target.y - TOP) / TILE);
-  demoPath = bfsPath(hx, hy, tx, ty, blocked);
-  if (!demoPath) {
-    // Target tile itself is guarded: stage on a nearby unblocked tile and
-    // wait for the slime to patrol away instead of charging through it.
-    const cands = [[tx + 1, ty], [tx - 1, ty], [tx, ty + 1], [tx, ty - 1],
-      [tx + 1, ty + 1], [tx - 1, ty - 1], [tx + 1, ty - 1], [tx - 1, ty + 1]];
-    for (const [cx, cy] of cands) {
-      if (isSolid(cx, cy) || blocked(cx, cy)) continue;
-      demoPath = bfsPath(hx, hy, cx, cy, blocked);
-      if (demoPath) break;
-    }
+const demo = { path: [], replanAt: 0, target: null };
+function slimeBlocked() {
+  const blocked = new Set();
+  for (const s of slimes) {
+    const stx = Math.floor(s.x / TILE), sty = Math.floor(s.y / TILE);
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++)
+        blocked.add((stx + dx) + "," + (sty + dy));
   }
+  return blocked;
+}
+function demoReplan() {
+  const hx = Math.floor(hero.x / TILE), hy = Math.floor(hero.y / TILE);
+  let targets = gems.filter(g => !g.taken).map(g => [g.tx, g.ty]);
+  if (!targets.length) targets = [[exitTile.x, exitTile.y]];
+  const blocked = slimeBlocked();
+  let best = null;
+  for (const [tx, ty] of targets) {
+    const p = bfs(hx, hy, tx, ty, blocked) || bfs(hx, hy, tx, ty, null);
+    if (p && (!best || p.length < best.length)) best = p;
+  }
+  demo.path = best || [];
+  demo.replanAt = game.elapsed + 0.25;
+}
+function demoStep(dt) {
+  if (game.elapsed >= demo.replanAt || !demo.path.length) demoReplan();
+  const next = demo.path[0];
+  if (!next) return;
+  const c = tileCenter(next[0], next[1]);
+  const dx = c.x - hero.x, dy = c.y - hero.y;
+  const d = Math.hypot(dx, dy);
+  if (d < 7) { demo.path.shift(); return; }
+  const step = HERO_SPEED * dt;
+  moveBody(hero, (dx / d) * step, (dy / d) * step);
+  hero.face = dx !== 0 ? Math.sign(dx) : hero.face;
 }
 
-// ---- update ----
-function step(dt) {
-  if (state !== 'playing') return;
-  timeLeft -= dt;
-  if (timeLeft <= 0) { timeLeft = 0; return lose('torch'); }
-  if (invuln > 0) invuln -= dt;
-
-  // hero movement
-  let mx = 0, my = 0;
-  if (DEMO) {
-    demoThink(dt);
-    if (demoPath && demoPath.length > 1) {
-      const next = tileCenter(demoPath[1][0], demoPath[1][1]);
-      const dx = next.x - hero.x, dy = next.y - hero.y;
-      if (Math.hypot(dx, dy) > 4) { mx = dx; my = dy; }
-    } else if (demoPath && demoPath.length === 1) {
-      const target = gems.find((g) => !g.taken) || (exitOpen ? { x: EXIT_SPOT.x, y: EXIT_SPOT.y } : null);
-      if (target) { mx = target.x - hero.x; my = target.y - hero.y; }
-    }
-  } else {
-    if (keys['arrowleft'] || keys['a']) mx -= 1;
-    if (keys['arrowright'] || keys['d']) mx += 1;
-    if (keys['arrowup'] || keys['w']) my -= 1;
-    if (keys['arrowdown'] || keys['s']) my += 1;
-  }
-  if (mx || my) {
-    const len = Math.hypot(mx, my); mx /= len; my /= len;
-    if (mx !== 0) hero.face = mx > 0 ? 1 : -1;
-    const nx = hero.x + mx * hero.speed * dt;
-    if (!circleHitsWall(nx, hero.y, hero.r)) hero.x = nx;
-    const ny = hero.y + my * hero.speed * dt;
-    if (!circleHitsWall(hero.x, ny, hero.r)) hero.y = ny;
-  }
-
-  // gems
-  for (const g of gems) {
-    g.bob += dt * 3;
-    if (!g.taken && Math.hypot(g.x - hero.x, g.y - hero.y) < 26) {
-      g.taken = true; score += 100;
-      burst(g.x, g.y, '#39d5ff', 14, 150);
-      sfxPickup();
-      if (gems.every((gg) => gg.taken)) { exitOpen = true; burst(EXIT_SPOT.x, EXIT_SPOT.y, '#ffd34d', 20, 170); }
-    }
-  }
-
-  // slimes: patrol, or chase the hero when close
+// --- Slimes ----------------------------------------------------------------
+function updateSlimes(dt) {
   for (const s of slimes) {
     s.wob += dt * 6;
-    const dh = Math.hypot(hero.x - s.x, hero.y - s.y);
-    let tx, ty, sp;
-    if (dh < 70) { tx = hero.x; ty = hero.y; sp = 70; }
-    else {
-      tx = s.toB ? s.bx : s.ax; ty = s.toB ? s.by : s.ay; sp = 55;
-      if (Math.hypot(tx - s.x, ty - s.y) < 6) s.toB = !s.toB;
+    const dx = hero.x - s.x, dy = hero.y - s.y;
+    const dist = Math.hypot(dx, dy);
+    if (game.state === "playing" && dist < CHASE_RANGE && dist > 1) {
+      // Chase the hero, axis-separated so slimes slide along walls too.
+      const step = SLIME_CHASE * dt;
+      moveBody(s, (dx / dist) * step, 0);
+      moveBody(s, 0, (dy / dist) * step);
+    } else {
+      // Patrol horizontally; bounce off walls.
+      const step = SLIME_PATROL * dt * s.dir;
+      const nx = s.x + step;
+      if (hitsWall(nx, s.y, 13)) s.dir *= -1;
+      else s.x = nx;
     }
-    const dd = Math.hypot(tx - s.x, ty - s.y);
-    if (dd > 1) {
-      const nx = s.x + ((tx - s.x) / dd) * sp * dt;
-      const ny = s.y + ((ty - s.y) / dd) * sp * dt;
-      if (!circleHitsWall(nx, s.y, s.r)) s.x = nx;
-      if (!circleHitsWall(s.x, ny, s.r)) s.y = ny;
+  }
+}
+
+// --- Pickups, exit, hearts --------------------------------------------------
+function checkPickups() {
+  for (const g of gems) {
+    if (g.taken) continue;
+    if (Math.hypot(hero.x - g.x, hero.y - g.y) < 28) {
+      g.taken = true;
+      game.gems++;
+      game.score += 100;
+      burst(g.x, g.y, "#7fd4ff", 16);
+      burst(g.x, g.y, "#ffffff", 6);
+      beep(880, 0.12, "sine", 0.14);
+      setTimeout(() => beep(1320, 0.1, "sine", 0.1), 60);
     }
-    if (dh < s.r + hero.r - 2 && invuln <= 0) {
-      hearts -= 1; invuln = 1.5;
-      burst(hero.x, hero.y, '#ff4d6d', 16, 180);
-      sfxHurt();
-      hero.x += (hero.x - s.x) / (dh || 1) * 26;
-      hero.y += (hero.y - s.y) / (dh || 1) * 26;
-      if (hearts <= 0) return lose('slime');
+  }
+  const ec = tileCenter(exitTile.x, exitTile.y);
+  if (game.gems >= TOTAL_GEMS && Math.hypot(hero.x - ec.x, hero.y - ec.y) < 30) {
+    game.score += 10 * Math.ceil(game.timeLeft);
+    game.state = "won";
+    burst(hero.x, hero.y, "#ffd76e", 30);
+    jingle([523, 659, 784, 1047]);
+  }
+}
+function checkSlimeHits() {
+  if (hero.invuln > 0) return;
+  for (const s of slimes) {
+    if (Math.hypot(hero.x - s.x, hero.y - s.y) < 28) {
+      game.hearts--;
+      burst(hero.x, hero.y, "#ff5d73", 18);
+      beep(160, 0.25, "sawtooth", 0.16);
+      if (game.hearts <= 0) {
+        game.state = "lost";
+        game.reason = "hearts";
+        jingle([392, 311, 233]);
+      } else {
+        // Knock the hero back to the entrance, briefly untouchable.
+        hero.x = startTile.x * TILE + TILE / 2;
+        hero.y = startTile.y * TILE + TILE / 2;
+        hero.invuln = 2.5;
+        demo.path = [];
+      }
+      return;
+    }
+  }
+}
+
+// --- Flow ------------------------------------------------------------------
+function startGame() {
+  if (game.state !== "start") return;
+  initAudio();
+  game.state = "playing";
+  beep(523, 0.1, "triangle", 0.12);
+}
+function resetGame() {
+  hero.x = startTile.x * TILE + TILE / 2;
+  hero.y = startTile.y * TILE + TILE / 2;
+  hero.invuln = 0;
+  for (const g of gems) g.taken = false;
+  game.state = "playing";
+  game.reason = "";
+  game.hearts = TOTAL_HEARTS;
+  game.gems = 0;
+  game.score = 0;
+  game.timeLeft = TIME_LIMIT;
+  game.elapsed = 0;
+  particles.length = 0;
+  demo.path = [];
+  demo.replanAt = 0;
+  initAudio();
+}
+canvas.addEventListener("click", () => {
+  if (game.state === "start") startGame();
+  else if (game.state === "won" || game.state === "lost") resetGame();
+});
+window.addEventListener("keydown", (e) => {
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(e.key)) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+  if ((e.key === "Enter" || e.key === " ") && game.state === "start") startGame();
+  else if ((e.key === "Enter" || e.key === " ") && (game.state === "won" || game.state === "lost")) resetGame();
+});
+window.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+// --- Update ----------------------------------------------------------------
+function update(dt) {
+  if (game.state !== "playing") return;
+  game.elapsed += dt;
+  game.timeLeft -= dt;
+  if (game.timeLeft <= 0) {
+    game.timeLeft = 0;
+    game.state = "lost";
+    game.reason = "torch";
+    jingle([330, 262, 196]);
+    return;
+  }
+  if (hero.invuln > 0) hero.invuln -= dt;
+
+  if (DEMO) {
+    demoStep(dt);
+  } else {
+    let dx = 0, dy = 0;
+    if (keys["arrowleft"] || keys["a"]) dx -= 1;
+    if (keys["arrowright"] || keys["d"]) dx += 1;
+    if (keys["arrowup"] || keys["w"]) dy -= 1;
+    if (keys["arrowdown"] || keys["s"]) dy += 1;
+    if (dx || dy) {
+      const len = Math.hypot(dx, dy);
+      moveBody(hero, (dx / len) * HERO_SPEED * dt, (dy / len) * HERO_SPEED * dt);
+      if (dx !== 0) hero.face = Math.sign(dx);
     }
   }
 
-  // exit
-  if (exitOpen && Math.hypot(EXIT_SPOT.x - hero.x, EXIT_SPOT.y - hero.y) < 28) return win();
+  updateSlimes(dt);
+  checkPickups();
+  if (game.state === "playing") checkSlimeHits();
 
-  // particles
-  for (const p of particles) {
-    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160 * dt;
+    if (p.life <= 0) particles.splice(i, 1);
   }
-  particles = particles.filter((p) => p.life > 0);
-}
-function win() {
-  state = 'won';
-  score += Math.round(timeLeft) * 10;
-  burst(hero.x, hero.y, '#ffd34d', 40, 220);
-  sfxWin();
-}
-function lose(reason) {
-  state = 'lost'; loseReason = reason;
-  sfxLose();
 }
 
-// ---- render ----
-let floorPattern = null;
-function makeFloor() {
-  const c = document.createElement('canvas'); c.width = 64; c.height = 64;
-  const g = c.getContext('2d');
-  g.fillStyle = '#1b1626'; g.fillRect(0, 0, 64, 64);
-  g.fillStyle = '#201a2e';
-  g.fillRect(0, 0, 32, 32); g.fillRect(32, 32, 32, 32);
-  g.fillStyle = 'rgba(255,255,255,0.03)';
-  for (let i = 0; i < 24; i++) g.fillRect(Math.floor(rng() * 64), Math.floor(rng() * 64), 2, 2);
-  floorPattern = ctx.createPattern(c, 'repeat');
-}
-makeFloor();
+// --- Render ----------------------------------------------------------------
+const hudGems = document.getElementById("hud-gems");
+const hudHearts = document.getElementById("hud-hearts");
+const hudTime = document.getElementById("hud-time");
+const hudScore = document.getElementById("hud-score");
 
-function drawHeart(x, y, filled, s) {
-  ctx.save(); ctx.translate(x, y); ctx.scale(s / 16, s / 16);
-  ctx.beginPath();
-  ctx.moveTo(0, 5); ctx.bezierCurveTo(-8, -3, -4, -9, 0, -4); ctx.bezierCurveTo(4, -9, 8, -3, 0, 5);
-  ctx.fillStyle = filled ? '#ff4d6d' : 'rgba(255,255,255,0.25)';
-  ctx.fill(); ctx.restore();
+function drawTileFloor(x, y) {
+  const shade = ((x * 7 + y * 13) % 3) * 4;
+  ctx.fillStyle = `rgb(${26 + shade},${20 + shade},${38 + shade})`;
+  ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+  ctx.strokeStyle = "rgba(0,0,0,0.25)";
+  ctx.strokeRect(x * TILE + 0.5, y * TILE + 0.5, TILE - 1, TILE - 1);
 }
-function drawGem(x, y, bob, t) {
-  const yy = y + Math.sin(bob + t) * 3;
+function drawWall(x, y) {
+  ctx.fillStyle = "#3d3358";
+  ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+  ctx.fillStyle = "#574a7d";
+  ctx.fillRect(x * TILE, y * TILE, TILE, 8);
+  ctx.fillStyle = "#2a2340";
+  ctx.fillRect(x * TILE, y * TILE + TILE - 6, TILE, 6);
+  ctx.strokeStyle = "rgba(0,0,0,0.4)";
+  ctx.strokeRect(x * TILE + 0.5, y * TILE + 0.5, TILE - 1, TILE - 1);
+}
+function drawGem(g, t) {
+  const bob = Math.sin(t * 3 + g.phase) * 3;
+  const cx = g.x, cy = g.y + bob;
+  const pulse = 1 + Math.sin(t * 5 + g.phase) * 0.12;
   ctx.save();
-  ctx.shadowColor = '#39d5ff'; ctx.shadowBlur = 14;
-  ctx.fillStyle = '#39d5ff';
-  ctx.beginPath();
-  ctx.moveTo(x, yy - 10); ctx.lineTo(x + 8, yy); ctx.lineTo(x, yy + 10); ctx.lineTo(x - 8, yy);
-  ctx.closePath(); ctx.fill();
-  ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(255,255,255,0.85)';
-  ctx.beginPath();
-  ctx.moveTo(x, yy - 6); ctx.lineTo(x + 3, yy - 1); ctx.lineTo(x, yy + 3); ctx.lineTo(x - 3, yy - 1);
-  ctx.closePath(); ctx.fill();
+  ctx.translate(cx, cy);
+  ctx.scale(pulse, pulse);
+  ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = "#57c8ff";
+  ctx.fillRect(-8, -8, 16, 16);
+  ctx.fillStyle = "#bfeaff";
+  ctx.fillRect(-8, -8, 16, 6);
+  ctx.strokeStyle = "#e8fbff";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(-8, -8, 16, 16);
   ctx.restore();
 }
-
-let elapsed = 0;
+function drawSlime(s, t) {
+  const wob = Math.sin(s.wob) * 2;
+  ctx.fillStyle = "#58c96b";
+  ctx.beginPath();
+  ctx.ellipse(s.x, s.y + 4 + wob * 0.4, 17, 13 + wob * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#8be89a";
+  ctx.beginPath();
+  ctx.ellipse(s.x - 4, s.y - 2, 8, 5, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+  // Eyes look toward the hero.
+  const ex = Math.sign(hero.x - s.x) * 2 || 0;
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(s.x - 6 + ex, s.y - 2, 3.4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(s.x + 6 + ex, s.y - 2, 3.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#101018";
+  ctx.beginPath(); ctx.arc(s.x - 6 + ex * 1.6, s.y - 2, 1.7, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(s.x + 6 + ex * 1.6, s.y - 2, 1.7, 0, Math.PI * 2); ctx.fill();
+}
+function drawExit(t) {
+  const c = tileCenter(exitTile.x, exitTile.y);
+  const open = game.gems >= TOTAL_GEMS;
+  const glow = open ? 0.75 + Math.sin(t * 4) * 0.25 : 0.25;
+  ctx.save();
+  ctx.globalAlpha = glow;
+  ctx.fillStyle = open ? "#ffd76e" : "#6b5a2e";
+  ctx.beginPath(); ctx.arc(c.x, c.y, 24, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = open ? "#3a2c00" : "#241f14";
+  ctx.fillRect(c.x - 11, c.y - 15, 22, 30);
+  ctx.strokeStyle = open ? "#ffe9a8" : "#8a7a4a";
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(c.x - 11, c.y - 15, 22, 30);
+  if (open) {
+    ctx.fillStyle = "#fff3c4";
+    ctx.font = "bold 15px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("➤", c.x, c.y + 5);
+  } else {
+    ctx.fillStyle = "#c9b478";
+    ctx.font = "bold 13px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(game.gems + "/8", c.x, c.y + 34);
+  }
+}
+function drawHero(t) {
+  const blink = hero.invuln > 0 && Math.floor(t * 10) % 2 === 0;
+  if (blink) return;
+  const flame = Math.sin(t * 11) * 2 + Math.sin(t * 23) * 1.2;
+  // Torch flame above the hero.
+  ctx.fillStyle = "#ffa63d";
+  ctx.beginPath();
+  ctx.ellipse(hero.x + hero.face * 10, hero.y - 22 + flame * 0.4, 5, 8 + flame * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#ffe9a8";
+  ctx.beginPath();
+  ctx.ellipse(hero.x + hero.face * 10, hero.y - 20 + flame * 0.4, 2.5, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // Body: little hooded adventurer.
+  ctx.fillStyle = "#e8913a";
+  ctx.beginPath(); ctx.arc(hero.x, hero.y, hero.r, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#7a4a1d";
+  ctx.beginPath(); ctx.arc(hero.x, hero.y - 3, 9, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(hero.x - 5 + hero.face * 2, hero.y - 1, 2.6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(hero.x + 5 + hero.face * 2, hero.y - 1, 2.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#101018";
+  ctx.beginPath(); ctx.arc(hero.x - 5 + hero.face * 3, hero.y - 1, 1.3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(hero.x + 5 + hero.face * 3, hero.y - 1, 1.3, 0, Math.PI * 2); ctx.fill();
+}
+function drawDarkness(t) {
+  const flicker = Math.sin(t * 9) * 6 + Math.sin(t * 17) * 4;
+  const radius = 196 + flicker;
+  const g = ctx.createRadialGradient(hero.x, hero.y, 42, hero.x, hero.y, radius);
+  g.addColorStop(0, "rgba(4,2,10,0)");
+  g.addColorStop(0.55, "rgba(4,2,10,0.55)");
+  g.addColorStop(1, "rgba(4,2,10,0.96)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+function panel(title, lines, accent) {
+  ctx.fillStyle = "rgba(8,5,18,0.82)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(150, 130, W - 300, H - 260);
+  ctx.fillStyle = accent;
+  ctx.font = "bold 44px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(title, W / 2, 218);
+  ctx.fillStyle = "#e8e2f5";
+  ctx.font = "19px monospace";
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, 268 + i * 30));
+}
 function render(t) {
   ctx.clearRect(0, 0, W, H);
-  // floor
-  ctx.fillStyle = floorPattern; ctx.fillRect(0, TOP, W, ROWS * TILE);
-  // walls
-  for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
-    if (!isSolid(cx, cy)) continue;
-    const x = cx * TILE, y = TOP + cy * TILE;
-    ctx.fillStyle = '#3a2f52'; ctx.fillRect(x, y, TILE, TILE);
-    ctx.fillStyle = '#4d3f6d'; ctx.fillRect(x, y, TILE, 5);
-    ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(x, y + TILE - 4, TILE, 4);
-    ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.strokeRect(x + 0.5, y + 0.5, TILE - 1, TILE - 1);
-  }
-  // exit
-  const ex = EXIT_SPOT;
-  ctx.save();
-  if (exitOpen) { ctx.shadowColor = '#ffd34d'; ctx.shadowBlur = 22; }
-  ctx.fillStyle = exitOpen ? '#ffd34d' : '#6b6478';
-  ctx.fillRect(ex.x - 16, ex.y - 20, 32, 40);
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = '#14101c'; ctx.fillRect(ex.x - 10, ex.y - 12, 20, 32);
-  if (exitOpen) {
-    ctx.fillStyle = '#fff3c4'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center';
-    ctx.fillText('EXIT', ex.x, ex.y - 26);
-  } else {
-    ctx.strokeStyle = '#9a93a8'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(ex.x - 10, ex.y - 12); ctx.lineTo(ex.x + 10, ex.y + 20);
-    ctx.moveTo(ex.x + 10, ex.y - 12); ctx.lineTo(ex.x - 10, ex.y + 20); ctx.stroke();
-  }
-  ctx.restore();
-  // gems
-  for (const g of gems) if (!g.taken) drawGem(g.x, g.y, g.bob, t);
-  // slimes
-  for (const s of slimes) {
-    const wob = Math.sin(s.wob) * 2;
-    ctx.save();
-    ctx.fillStyle = '#58c96b';
-    ctx.beginPath();
-    ctx.ellipse(s.x, s.y + wob * 0.4, 14, 12 + wob * 0.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#2c7a3a';
-    ctx.beginPath(); ctx.arc(s.x - 5, s.y - 3, 2.5, 0, Math.PI * 2); ctx.arc(s.x + 5, s.y - 3, 2.5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.beginPath(); ctx.arc(s.x - 5, s.y - 4, 1.2, 0, Math.PI * 2); ctx.arc(s.x + 5, s.y - 4, 1.2, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-  }
-  // hero (blink while invulnerable)
-  if (!(invuln > 0 && Math.floor(t * 12) % 2 === 0)) {
-    ctx.save();
-    ctx.shadowColor = '#ffb347'; ctx.shadowBlur = 18;
-    ctx.fillStyle = '#ffb347';
-    ctx.beginPath(); ctx.arc(hero.x, hero.y, hero.r, 0, Math.PI * 2); ctx.fill();
-    ctx.shadowBlur = 0;
-    // torch flame
-    const fl = 5 + Math.sin(t * 9 + hero.x) * 2;
-    ctx.fillStyle = '#ff8c1a';
-    ctx.beginPath();
-    ctx.moveTo(hero.x + hero.face * 16, hero.y - 4);
-    ctx.lineTo(hero.x + hero.face * (24 + fl), hero.y - 2);
-    ctx.lineTo(hero.x + hero.face * 16, hero.y + 4);
-    ctx.closePath(); ctx.fill();
-    // face
-    ctx.fillStyle = '#14101c';
-    ctx.beginPath(); ctx.arc(hero.x + hero.face * 4, hero.y - 3, 2.2, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-  }
-  // particles
+  for (let y = 0; y < ROWS; y++)
+    for (let x = 0; x < COLS; x++)
+      if (!isWall(x, y)) drawTileFloor(x, y);
+  for (const [x, y] of walls) drawWall(x, y);
+  drawExit(t);
+  for (const g of gems) if (!g.taken) drawGem(g, t);
+  for (const s of slimes) drawSlime(s, t);
+  drawHero(t);
   for (const p of particles) {
     ctx.globalAlpha = Math.max(0, p.life / p.max);
     ctx.fillStyle = p.color;
     ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
   }
   ctx.globalAlpha = 1;
-  // torchlight darkness
-  const grad = ctx.createRadialGradient(hero.x, hero.y, 60, hero.x, hero.y, 330);
-  grad.addColorStop(0, 'rgba(5,3,10,0)');
-  grad.addColorStop(0.45, 'rgba(5,3,10,0.35)');
-  grad.addColorStop(1, 'rgba(5,3,10,0.93)');
-  ctx.fillStyle = grad; ctx.fillRect(0, TOP, W, ROWS * TILE);
-  // warm glow around hero
-  const glow = ctx.createRadialGradient(hero.x, hero.y, 8, hero.x, hero.y, 120);
-  glow.addColorStop(0, 'rgba(255,170,60,0.20)'); glow.addColorStop(1, 'rgba(255,170,60,0)');
-  ctx.fillStyle = glow; ctx.fillRect(hero.x - 120, hero.y - 120, 240, 240);
+  if (game.state !== "start") drawDarkness(t);
 
-  // HUD
-  ctx.fillStyle = '#14101c'; ctx.fillRect(0, 0, W, TOP);
-  ctx.fillStyle = '#c41c83'; ctx.fillRect(0, TOP - 3, W, 3);
-  ctx.textBaseline = 'middle';
-  drawGem(28, 30, 0, 0);
-  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px monospace'; ctx.textAlign = 'left';
-  ctx.fillText(`${gems.filter((g) => g.taken).length}/${GEM_TOTAL}`, 44, 31);
-  for (let i = 0; i < HEARTS_MAX; i++) drawHeart(150 + i * 30, 30, i < hearts, 15);
-  // timer bar
-  const tw = 300, tx = 330;
-  ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.fillRect(tx, 20, tw, 20);
-  ctx.fillStyle = timeLeft > 15 ? '#ffb347' : '#ff4d6d';
-  ctx.fillRect(tx, 20, Math.max(0, tw * (timeLeft / TIME_LIMIT)), 20);
-  ctx.fillStyle = '#fff'; ctx.font = 'bold 16px monospace'; ctx.textAlign = 'left';
-  ctx.fillText(`\uD83D\uDD25 ${Math.ceil(timeLeft)}s`, tx + tw + 12, 31);
-  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px monospace'; ctx.textAlign = 'right';
-  ctx.fillText(`SCORE ${score}`, W - 20, 31);
-
-  // overlays
-  if (state === 'start') {
-    ctx.fillStyle = 'rgba(5,3,10,0.78)'; ctx.fillRect(0, 0, W, H);
-    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd34d';
-    ctx.font = 'bold 44px monospace';
-    ctx.fillText('GEM RUSH DUNGEON', W / 2, 150);
-    ctx.fillStyle = '#fff'; ctx.font = '17px monospace';
-    ctx.fillText('One prompt. One dungeon. 60 seconds of torchlight.', W / 2, 196);
-    ctx.fillStyle = '#b9b3c9'; ctx.font = '15px monospace';
-    ctx.fillText('"Collect all 8 gems, dodge the slimes, reach the exit', W / 2, 240);
-    ctx.fillText('before the torch burns out."', W / 2, 262);
-    ctx.fillStyle = '#39d5ff'; ctx.font = 'bold 19px monospace';
-    ctx.fillText('WASD / ARROWS to move  •  CLICK or ENTER to start', W / 2, 330);
-    if (DEMO) { ctx.fillStyle = '#8fffab'; ctx.fillText('DEMO — autopilot playing', W / 2, 366); }
-  } else if (state === 'won') {
-    ctx.fillStyle = 'rgba(5,20,8,0.72)'; ctx.fillRect(0, 0, W, H);
-    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd34d';
-    ctx.font = 'bold 44px monospace';
-    ctx.fillText('DUNGEON CLEARED!', W / 2, 210);
-    ctx.fillStyle = '#fff'; ctx.font = 'bold 24px monospace';
-    ctx.fillText(`SCORE ${score}  •  ${Math.ceil(timeLeft)}s of torch left`, W / 2, 262);
-    ctx.fillStyle = '#8fffab'; ctx.font = '18px monospace';
-    ctx.fillText('One prompt did all of this.  •  CLICK or ENTER to play again', W / 2, 310);
-  } else if (state === 'lost') {
-    ctx.fillStyle = 'rgba(20,3,8,0.78)'; ctx.fillRect(0, 0, W, H);
-    ctx.textAlign = 'center'; ctx.fillStyle = '#ff4d6d';
-    ctx.font = 'bold 40px monospace';
-    ctx.fillText(loseReason === 'torch' ? 'THE TORCH BURNED OUT' : 'THE SLIMES GOT YOU', W / 2, 210);
-    ctx.fillStyle = '#fff'; ctx.font = 'bold 22px monospace';
-    ctx.fillText(`SCORE ${score}  •  ${gems.filter((g) => g.taken).length}/${GEM_TOTAL} gems`, W / 2, 260);
-    ctx.fillStyle = '#b9b3c9'; ctx.font = '18px monospace';
-    ctx.fillText('CLICK or ENTER to try again', W / 2, 306);
+  if (game.state === "start") {
+    panel("GEM RUSH DUNGEON", [
+      "A torch-lit dungeon. 8 gems. 3 slimes. 60 seconds of light.",
+      "Move with WASD or Arrow keys.",
+      "Slimes cost a heart and send you back to the entrance.",
+      "Grab every gem, then escape through the golden exit.",
+      "",
+      "— CLICK TO START —",
+    ], "#f5d76e");
+  } else if (game.state === "won") {
+    panel("YOU ESCAPED!", [
+      `All 8 gems collected with ${Math.ceil(game.timeLeft)}s of torch to spare.`,
+      `FINAL SCORE: ${game.score}`,
+      "",
+      "Click to play again",
+    ], "#7df9c8");
+  } else if (game.state === "lost") {
+    const msg = game.reason === "torch"
+      ? "The torch burned out — darkness swallowed the dungeon."
+      : "The slimes got you — no hearts left.";
+    panel("GAME OVER", [msg, `Gems: ${game.gems} / 8    Score: ${game.score}`, "", "Click to try again"], "#ff5d73");
   }
+
+  hudGems.textContent = `💎 ${game.gems} / 8`;
+  hudHearts.textContent = "♥ ".repeat(game.hearts).trim() || "—";
+  hudTime.textContent = `🔥 ${Math.ceil(game.timeLeft)}s`;
+  hudScore.textContent = `SCORE ${game.score}`;
 }
 
-// ---- main loop (fixed step) ----
-let last = performance.now(), acc = 0;
+// --- Main loop -------------------------------------------------------------
+let last = performance.now();
+let ready = false;
 function frame(now) {
-  const dt = Math.min(0.1, (now - last) / 1000);
-  last = now; elapsed += dt;
-  acc += dt;
-  while (acc >= 1 / 60) { step(1 / 60); acc -= 1 / 60; }
-  render(elapsed);
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render(now / 1000);
+  syncExpose();
+  if (!ready) { ready = true; window.__gameReady = true; }
   requestAnimationFrame(frame);
 }
-window.__game = {
-  get state() { return state; },
-  get score() { return score; },
-  get gems() { return gems.filter((g) => g.taken).length; },
-  get gemsTotal() { return GEM_TOTAL; },
-  get hearts() { return hearts; },
-  get timeLeft() { return timeLeft; },
-  get hero() { return { x: hero.x, y: hero.y }; },
-  get exitOpen() { return exitOpen; },
-  get demo() { return DEMO; },
-};
+if (DEMO) {
+  // Autopilot starts the moment the page loads.
+  game.state = "playing";
+  initAudio();
+}
 requestAnimationFrame(frame);
-window.__gameReady = true;
 </script>
 </body>
 </html>
