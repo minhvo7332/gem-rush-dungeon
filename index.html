@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gem Rush Dungeon — one prompt, one dungeon</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0812; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { width: 100vw; height: 100vh; object-fit: contain; display: block; background: #0b0812; }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<script>
+'use strict';
+/*
+ * GEM RUSH DUNGEON — built from ONE prompt:
+ * "Build a tiny browser dungeon game: a torch-lit hero moves with WASD or
+ *  arrow keys, collects all 8 gems, dodges 3 slimes, and reaches the exit
+ *  before the 60-second torch burns out. Score, particles, win/lose
+ *  screens, WebAudio bleeps."
+ *
+ * Controls: WASD / arrow keys to move. Click or ENTER to start / restart.
+ * Demo mode (?demo=1): an autopilot plays the whole game by itself.
+ * ?seed=N sets the demo RNG seed. ?time=N overrides the torch timer.
+ *
+ * Map legend: '#' wall, '.' floor, 'G' gem, 'H' hero start, 'E' exit.
+ */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const TILE = 32, COLS = 30, ROWS = 15, TOP = 60;
+const W = COLS * TILE, H = TOP + ROWS * TILE; // 960 x 540
+const TIME_LIMIT = 60, GEM_TOTAL = 8, HEARTS_MAX = 3;
+
+const MAP = [
+  '##############################',
+  '#............................#',
+  '#..G.#........G..#.........G.#',
+  '#....#...........#........#..#',
+  '#....#.....####..#........#..#',
+  '#....#...........#.......G#..#',
+  '#............................#',
+  '#....G.....#.........#.......#',
+  '#..........#.........#.......#',
+  '#......#####.................#',
+  '#.............#......#.......#',
+  '#..#..........#......#..###..#',
+  '#.G#..........#.G..........G.#',
+  '#.H........................E.#',
+  '##############################',
+];
+
+const params = new URLSearchParams(location.search);
+const DEMO = params.get('demo') === '1';
+const SEED = parseInt(params.get('seed') || '7', 10) || 7;
+const TIME_OVERRIDE = parseInt(params.get('time') || '', 10);
+
+// Deterministic RNG (mulberry32) so the demo run is reproducible.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(SEED);
+
+// ---- parse the map ----
+const solid = new Uint8Array(COLS * ROWS);
+const GEM_SPOTS = [];
+let HERO_START = { x: 48, y: TOP + 13 * TILE + 16 };
+let EXIT_SPOT = { x: 27 * TILE + 16, y: TOP + 13 * TILE + 16 };
+for (let y = 0; y < ROWS; y++) {
+  for (let x = 0; x < COLS; x++) {
+    const ch = MAP[y][x];
+    const cx = x * TILE + TILE / 2, cy = TOP + y * TILE + TILE / 2;
+    if (ch === '#') solid[x + y * COLS] = 1;
+    else if (ch === 'G') GEM_SPOTS.push({ x: cx, y: cy });
+    else if (ch === 'H') HERO_START = { x: cx, y: cy };
+    else if (ch === 'E') EXIT_SPOT = { x: cx, y: cy };
+  }
+}
+const tileCenter = (cx, cy) => ({ x: cx * TILE + TILE / 2, y: TOP + cy * TILE + TILE / 2 });
+function isSolid(cx, cy) {
+  if (cx < 0 || cy < 0 || cx >= COLS || cy >= ROWS) return true;
+  return solid[cx + cy * COLS] === 1;
+}
+function circleHitsWall(px, py, r) {
+  const x0 = Math.floor((px - r) / TILE), x1 = Math.floor((px + r) / TILE);
+  const y0 = Math.floor((py - TOP - r) / TILE), y1 = Math.floor((py - TOP + r) / TILE);
+  for (let cy = y0; cy <= y1; cy++) {
+    for (let cx = x0; cx <= x1; cx++) {
+      if (!isSolid(cx, cy)) continue;
+      const rx = Math.max(cx * TILE, Math.min(px, cx * TILE + TILE));
+      const ry = Math.max(TOP + cy * TILE, Math.min(py, TOP + cy * TILE + TILE));
+      if ((px - rx) * (px - rx) + (py - ry) * (py - ry) < r * r) return true;
+    }
+  }
+  return false;
+}
+
+// Slime patrols: [from-tile, to-tile] pairs, walked back and forth.
+const SLIME_PATROLS = [
+  [[10, 2], [10, 6]],
+  [[23, 8], [28, 8]],
+  [[13, 6], [13, 9]],
+];
+
+// ---- audio: tiny WebAudio synth, fully guarded ----
+let audioCtx = null;
+function audio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    return audioCtx;
+  } catch (e) { return null; }
+}
+function tone(freq, dur, type, vol, delay) {
+  const ac = audio(); if (!ac) return;
+  try {
+    const t0 = ac.currentTime + (delay || 0);
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || 'square'; o.frequency.setValueAtTime(freq, t0);
+    g.gain.setValueAtTime(vol || 0.08, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  } catch (e) { /* silent */ }
+}
+const sfxPickup = () => { tone(988, 0.09, 'square', 0.07); tone(1480, 0.12, 'square', 0.06, 0.07); };
+const sfxHurt = () => { tone(150, 0.25, 'sawtooth', 0.10); };
+const sfxWin = () => { [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.18, 'triangle', 0.09, i * 0.11)); };
+const sfxLose = () => { [392, 311, 233].forEach((f, i) => tone(f, 0.22, 'sawtooth', 0.08, i * 0.14)); };
+
+// ---- state ----
+let state = 'start'; // start | playing | won | lost
+let hero, gems, slimes, particles, score, hearts, timeLeft, exitOpen, loseReason, invuln;
+let keys = {};
+let demoPath = null, demoTimer = 0;
+
+function reset() {
+  hero = { x: HERO_START.x, y: HERO_START.y, r: 13, speed: 180, face: 1 };
+  gems = GEM_SPOTS.map((s) => ({ x: s.x, y: s.y, taken: false, bob: rng() * 6.28 }));
+  slimes = SLIME_PATROLS.map((p, i) => {
+    const a = tileCenter(p[0][0], p[0][1]), b = tileCenter(p[1][0], p[1][1]);
+    return { x: a.x, y: a.y, ax: a.x, ay: a.y, bx: b.x, by: b.y, toB: true, r: 13, wob: rng() * 6.28, hue: i };
+  });
+  particles = [];
+  score = 0; hearts = HEARTS_MAX;
+  timeLeft = Number.isFinite(TIME_OVERRIDE) && TIME_OVERRIDE > 0 ? TIME_OVERRIDE : TIME_LIMIT;
+  exitOpen = false; loseReason = ''; invuln = 0;
+  demoPath = null; demoTimer = 0;
+  state = DEMO ? 'playing' : 'start';
+}
+reset();
+
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2, v = (0.3 + rng() * 0.7) * (speed || 140);
+    particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40, life: 0.5 + rng() * 0.4, max: 0.9, color, size: 2 + rng() * 3 });
+  }
+}
+
+function startGame() {
+  if (state === 'playing') return;
+  reset();
+  state = 'playing';
+  audio();
+}
+
+// ---- input ----
+const GAME_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '];
+addEventListener('keydown', (e) => {
+  if (GAME_KEYS.includes(e.key)) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === 'Enter' || e.key === ' ') {
+    if (state === 'start' || state === 'won' || state === 'lost') startGame();
+  }
+});
+addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('pointerdown', () => {
+  if (state === 'start' || state === 'won' || state === 'lost') startGame();
+});
+
+// ---- demo autopilot: BFS over the tile grid, routing around slimes ----
+function bfsPath(sx, sy, tx, ty, blocked) {
+  const key = (x, y) => y * COLS + x;
+  const prev = new Map(); const q = [[sx, sy]];
+  prev.set(key(sx, sy), null);
+  while (q.length) {
+    const [x, y] = q.shift();
+    if (x === tx && y === ty) {
+      const path = []; let k = key(x, y);
+      while (k !== null) { path.push([k % COLS, Math.floor(k / COLS)]); k = prev.get(k); }
+      return path.reverse();
+    }
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+      if (isSolid(nx, ny)) continue;
+      if (blocked && blocked(nx, ny)) continue;
+      const k = key(nx, ny);
+      if (!prev.has(k)) { prev.set(k, key(x, y)); q.push([nx, ny]); }
+    }
+  }
+  return null;
+}
+function demoThink(dt) {
+  demoTimer -= dt;
+  if (demoTimer > 0) return;
+  demoTimer = 0.25;
+  const hx = Math.floor(hero.x / TILE), hy = Math.floor((hero.y - TOP) / TILE);
+  const target = gems.find((g) => !g.taken) || (exitOpen ? { x: EXIT_SPOT.x, y: EXIT_SPOT.y } : null);
+  if (!target) { demoPath = null; return; }
+  // Block tiles near a slime AND near any point of a slime's whole patrol
+  // segment, so the autopilot never routes through a corridor a slime is
+  // about to patrol into — only its current spot is not enough.
+  const distSeg = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+    let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  };
+  const blocked = (cx, cy) => {
+    const c = tileCenter(cx, cy);
+    if (slimes.some((s) => Math.hypot(s.x - c.x, s.y - c.y) < 64)) return true;
+    return slimes.some((s) => distSeg(c.x, c.y, s.ax, s.ay, s.bx, s.by) < 72);
+  };
+  const tx = Math.floor(target.x / TILE), ty = Math.floor((target.y - TOP) / TILE);
+  demoPath = bfsPath(hx, hy, tx, ty, blocked);
+  if (!demoPath) {
+    // Target tile itself is guarded: stage on a nearby unblocked tile and
+    // wait for the slime to patrol away instead of charging through it.
+    const cands = [[tx + 1, ty], [tx - 1, ty], [tx, ty + 1], [tx, ty - 1],
+      [tx + 1, ty + 1], [tx - 1, ty - 1], [tx + 1, ty - 1], [tx - 1, ty + 1]];
+    for (const [cx, cy] of cands) {
+      if (isSolid(cx, cy) || blocked(cx, cy)) continue;
+      demoPath = bfsPath(hx, hy, cx, cy, blocked);
+      if (demoPath) break;
+    }
+  }
+}
+
+// ---- update ----
+function step(dt) {
+  if (state !== 'playing') return;
+  timeLeft -= dt;
+  if (timeLeft <= 0) { timeLeft = 0; return lose('torch'); }
+  if (invuln > 0) invuln -= dt;
+
+  // hero movement
+  let mx = 0, my = 0;
+  if (DEMO) {
+    demoThink(dt);
+    if (demoPath && demoPath.length > 1) {
+      const next = tileCenter(demoPath[1][0], demoPath[1][1]);
+      const dx = next.x - hero.x, dy = next.y - hero.y;
+      if (Math.hypot(dx, dy) > 4) { mx = dx; my = dy; }
+    } else if (demoPath && demoPath.length === 1) {
+      const target = gems.find((g) => !g.taken) || (exitOpen ? { x: EXIT_SPOT.x, y: EXIT_SPOT.y } : null);
+      if (target) { mx = target.x - hero.x; my = target.y - hero.y; }
+    }
+  } else {
+    if (keys['arrowleft'] || keys['a']) mx -= 1;
+    if (keys['arrowright'] || keys['d']) mx += 1;
+    if (keys['arrowup'] || keys['w']) my -= 1;
+    if (keys['arrowdown'] || keys['s']) my += 1;
+  }
+  if (mx || my) {
+    const len = Math.hypot(mx, my); mx /= len; my /= len;
+    if (mx !== 0) hero.face = mx > 0 ? 1 : -1;
+    const nx = hero.x + mx * hero.speed * dt;
+    if (!circleHitsWall(nx, hero.y, hero.r)) hero.x = nx;
+    const ny = hero.y + my * hero.speed * dt;
+    if (!circleHitsWall(hero.x, ny, hero.r)) hero.y = ny;
+  }
+
+  // gems
+  for (const g of gems) {
+    g.bob += dt * 3;
+    if (!g.taken && Math.hypot(g.x - hero.x, g.y - hero.y) < 26) {
+      g.taken = true; score += 100;
+      burst(g.x, g.y, '#39d5ff', 14, 150);
+      sfxPickup();
+      if (gems.every((gg) => gg.taken)) { exitOpen = true; burst(EXIT_SPOT.x, EXIT_SPOT.y, '#ffd34d', 20, 170); }
+    }
+  }
+
+  // slimes: patrol, or chase the hero when close
+  for (const s of slimes) {
+    s.wob += dt * 6;
+    const dh = Math.hypot(hero.x - s.x, hero.y - s.y);
+    let tx, ty, sp;
+    if (dh < 70) { tx = hero.x; ty = hero.y; sp = 70; }
+    else {
+      tx = s.toB ? s.bx : s.ax; ty = s.toB ? s.by : s.ay; sp = 55;
+      if (Math.hypot(tx - s.x, ty - s.y) < 6) s.toB = !s.toB;
+    }
+    const dd = Math.hypot(tx - s.x, ty - s.y);
+    if (dd > 1) {
+      const nx = s.x + ((tx - s.x) / dd) * sp * dt;
+      const ny = s.y + ((ty - s.y) / dd) * sp * dt;
+      if (!circleHitsWall(nx, s.y, s.r)) s.x = nx;
+      if (!circleHitsWall(s.x, ny, s.r)) s.y = ny;
+    }
+    if (dh < s.r + hero.r - 2 && invuln <= 0) {
+      hearts -= 1; invuln = 1.5;
+      burst(hero.x, hero.y, '#ff4d6d', 16, 180);
+      sfxHurt();
+      hero.x += (hero.x - s.x) / (dh || 1) * 26;
+      hero.y += (hero.y - s.y) / (dh || 1) * 26;
+      if (hearts <= 0) return lose('slime');
+    }
+  }
+
+  // exit
+  if (exitOpen && Math.hypot(EXIT_SPOT.x - hero.x, EXIT_SPOT.y - hero.y) < 28) return win();
+
+  // particles
+  for (const p of particles) {
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
+  }
+  particles = particles.filter((p) => p.life > 0);
+}
+function win() {
+  state = 'won';
+  score += Math.round(timeLeft) * 10;
+  burst(hero.x, hero.y, '#ffd34d', 40, 220);
+  sfxWin();
+}
+function lose(reason) {
+  state = 'lost'; loseReason = reason;
+  sfxLose();
+}
+
+// ---- render ----
+let floorPattern = null;
+function makeFloor() {
+  const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+  const g = c.getContext('2d');
+  g.fillStyle = '#1b1626'; g.fillRect(0, 0, 64, 64);
+  g.fillStyle = '#201a2e';
+  g.fillRect(0, 0, 32, 32); g.fillRect(32, 32, 32, 32);
+  g.fillStyle = 'rgba(255,255,255,0.03)';
+  for (let i = 0; i < 24; i++) g.fillRect(Math.floor(rng() * 64), Math.floor(rng() * 64), 2, 2);
+  floorPattern = ctx.createPattern(c, 'repeat');
+}
+makeFloor();
+
+function drawHeart(x, y, filled, s) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(s / 16, s / 16);
+  ctx.beginPath();
+  ctx.moveTo(0, 5); ctx.bezierCurveTo(-8, -3, -4, -9, 0, -4); ctx.bezierCurveTo(4, -9, 8, -3, 0, 5);
+  ctx.fillStyle = filled ? '#ff4d6d' : 'rgba(255,255,255,0.25)';
+  ctx.fill(); ctx.restore();
+}
+function drawGem(x, y, bob, t) {
+  const yy = y + Math.sin(bob + t) * 3;
+  ctx.save();
+  ctx.shadowColor = '#39d5ff'; ctx.shadowBlur = 14;
+  ctx.fillStyle = '#39d5ff';
+  ctx.beginPath();
+  ctx.moveTo(x, yy - 10); ctx.lineTo(x + 8, yy); ctx.lineTo(x, yy + 10); ctx.lineTo(x - 8, yy);
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.beginPath();
+  ctx.moveTo(x, yy - 6); ctx.lineTo(x + 3, yy - 1); ctx.lineTo(x, yy + 3); ctx.lineTo(x - 3, yy - 1);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+let elapsed = 0;
+function render(t) {
+  ctx.clearRect(0, 0, W, H);
+  // floor
+  ctx.fillStyle = floorPattern; ctx.fillRect(0, TOP, W, ROWS * TILE);
+  // walls
+  for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
+    if (!isSolid(cx, cy)) continue;
+    const x = cx * TILE, y = TOP + cy * TILE;
+    ctx.fillStyle = '#3a2f52'; ctx.fillRect(x, y, TILE, TILE);
+    ctx.fillStyle = '#4d3f6d'; ctx.fillRect(x, y, TILE, 5);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(x, y + TILE - 4, TILE, 4);
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.strokeRect(x + 0.5, y + 0.5, TILE - 1, TILE - 1);
+  }
+  // exit
+  const ex = EXIT_SPOT;
+  ctx.save();
+  if (exitOpen) { ctx.shadowColor = '#ffd34d'; ctx.shadowBlur = 22; }
+  ctx.fillStyle = exitOpen ? '#ffd34d' : '#6b6478';
+  ctx.fillRect(ex.x - 16, ex.y - 20, 32, 40);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#14101c'; ctx.fillRect(ex.x - 10, ex.y - 12, 20, 32);
+  if (exitOpen) {
+    ctx.fillStyle = '#fff3c4'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('EXIT', ex.x, ex.y - 26);
+  } else {
+    ctx.strokeStyle = '#9a93a8'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(ex.x - 10, ex.y - 12); ctx.lineTo(ex.x + 10, ex.y + 20);
+    ctx.moveTo(ex.x + 10, ex.y - 12); ctx.lineTo(ex.x - 10, ex.y + 20); ctx.stroke();
+  }
+  ctx.restore();
+  // gems
+  for (const g of gems) if (!g.taken) drawGem(g.x, g.y, g.bob, t);
+  // slimes
+  for (const s of slimes) {
+    const wob = Math.sin(s.wob) * 2;
+    ctx.save();
+    ctx.fillStyle = '#58c96b';
+    ctx.beginPath();
+    ctx.ellipse(s.x, s.y + wob * 0.4, 14, 12 + wob * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2c7a3a';
+    ctx.beginPath(); ctx.arc(s.x - 5, s.y - 3, 2.5, 0, Math.PI * 2); ctx.arc(s.x + 5, s.y - 3, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(s.x - 5, s.y - 4, 1.2, 0, Math.PI * 2); ctx.arc(s.x + 5, s.y - 4, 1.2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  // hero (blink while invulnerable)
+  if (!(invuln > 0 && Math.floor(t * 12) % 2 === 0)) {
+    ctx.save();
+    ctx.shadowColor = '#ffb347'; ctx.shadowBlur = 18;
+    ctx.fillStyle = '#ffb347';
+    ctx.beginPath(); ctx.arc(hero.x, hero.y, hero.r, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    // torch flame
+    const fl = 5 + Math.sin(t * 9 + hero.x) * 2;
+    ctx.fillStyle = '#ff8c1a';
+    ctx.beginPath();
+    ctx.moveTo(hero.x + hero.face * 16, hero.y - 4);
+    ctx.lineTo(hero.x + hero.face * (24 + fl), hero.y - 2);
+    ctx.lineTo(hero.x + hero.face * 16, hero.y + 4);
+    ctx.closePath(); ctx.fill();
+    // face
+    ctx.fillStyle = '#14101c';
+    ctx.beginPath(); ctx.arc(hero.x + hero.face * 4, hero.y - 3, 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+  // torchlight darkness
+  const grad = ctx.createRadialGradient(hero.x, hero.y, 60, hero.x, hero.y, 330);
+  grad.addColorStop(0, 'rgba(5,3,10,0)');
+  grad.addColorStop(0.45, 'rgba(5,3,10,0.35)');
+  grad.addColorStop(1, 'rgba(5,3,10,0.93)');
+  ctx.fillStyle = grad; ctx.fillRect(0, TOP, W, ROWS * TILE);
+  // warm glow around hero
+  const glow = ctx.createRadialGradient(hero.x, hero.y, 8, hero.x, hero.y, 120);
+  glow.addColorStop(0, 'rgba(255,170,60,0.20)'); glow.addColorStop(1, 'rgba(255,170,60,0)');
+  ctx.fillStyle = glow; ctx.fillRect(hero.x - 120, hero.y - 120, 240, 240);
+
+  // HUD
+  ctx.fillStyle = '#14101c'; ctx.fillRect(0, 0, W, TOP);
+  ctx.fillStyle = '#c41c83'; ctx.fillRect(0, TOP - 3, W, 3);
+  ctx.textBaseline = 'middle';
+  drawGem(28, 30, 0, 0);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px monospace'; ctx.textAlign = 'left';
+  ctx.fillText(`${gems.filter((g) => g.taken).length}/${GEM_TOTAL}`, 44, 31);
+  for (let i = 0; i < HEARTS_MAX; i++) drawHeart(150 + i * 30, 30, i < hearts, 15);
+  // timer bar
+  const tw = 300, tx = 330;
+  ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.fillRect(tx, 20, tw, 20);
+  ctx.fillStyle = timeLeft > 15 ? '#ffb347' : '#ff4d6d';
+  ctx.fillRect(tx, 20, Math.max(0, tw * (timeLeft / TIME_LIMIT)), 20);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 16px monospace'; ctx.textAlign = 'left';
+  ctx.fillText(`\uD83D\uDD25 ${Math.ceil(timeLeft)}s`, tx + tw + 12, 31);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px monospace'; ctx.textAlign = 'right';
+  ctx.fillText(`SCORE ${score}`, W - 20, 31);
+
+  // overlays
+  if (state === 'start') {
+    ctx.fillStyle = 'rgba(5,3,10,0.78)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd34d';
+    ctx.font = 'bold 44px monospace';
+    ctx.fillText('GEM RUSH DUNGEON', W / 2, 150);
+    ctx.fillStyle = '#fff'; ctx.font = '17px monospace';
+    ctx.fillText('One prompt. One dungeon. 60 seconds of torchlight.', W / 2, 196);
+    ctx.fillStyle = '#b9b3c9'; ctx.font = '15px monospace';
+    ctx.fillText('"Collect all 8 gems, dodge the slimes, reach the exit', W / 2, 240);
+    ctx.fillText('before the torch burns out."', W / 2, 262);
+    ctx.fillStyle = '#39d5ff'; ctx.font = 'bold 19px monospace';
+    ctx.fillText('WASD / ARROWS to move  •  CLICK or ENTER to start', W / 2, 330);
+    if (DEMO) { ctx.fillStyle = '#8fffab'; ctx.fillText('DEMO — autopilot playing', W / 2, 366); }
+  } else if (state === 'won') {
+    ctx.fillStyle = 'rgba(5,20,8,0.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd34d';
+    ctx.font = 'bold 44px monospace';
+    ctx.fillText('DUNGEON CLEARED!', W / 2, 210);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 24px monospace';
+    ctx.fillText(`SCORE ${score}  •  ${Math.ceil(timeLeft)}s of torch left`, W / 2, 262);
+    ctx.fillStyle = '#8fffab'; ctx.font = '18px monospace';
+    ctx.fillText('One prompt did all of this.  •  CLICK or ENTER to play again', W / 2, 310);
+  } else if (state === 'lost') {
+    ctx.fillStyle = 'rgba(20,3,8,0.78)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#ff4d6d';
+    ctx.font = 'bold 40px monospace';
+    ctx.fillText(loseReason === 'torch' ? 'THE TORCH BURNED OUT' : 'THE SLIMES GOT YOU', W / 2, 210);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 22px monospace';
+    ctx.fillText(`SCORE ${score}  •  ${gems.filter((g) => g.taken).length}/${GEM_TOTAL} gems`, W / 2, 260);
+    ctx.fillStyle = '#b9b3c9'; ctx.font = '18px monospace';
+    ctx.fillText('CLICK or ENTER to try again', W / 2, 306);
+  }
+}
+
+// ---- main loop (fixed step) ----
+let last = performance.now(), acc = 0;
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now; elapsed += dt;
+  acc += dt;
+  while (acc >= 1 / 60) { step(1 / 60); acc -= 1 / 60; }
+  render(elapsed);
+  requestAnimationFrame(frame);
+}
+window.__game = {
+  get state() { return state; },
+  get score() { return score; },
+  get gems() { return gems.filter((g) => g.taken).length; },
+  get gemsTotal() { return GEM_TOTAL; },
+  get hearts() { return hearts; },
+  get timeLeft() { return timeLeft; },
+  get hero() { return { x: hero.x, y: hero.y }; },
+  get exitOpen() { return exitOpen; },
+  get demo() { return DEMO; },
+};
+requestAnimationFrame(frame);
+window.__gameReady = true;
+</script>
+</body>
+</html>
